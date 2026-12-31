@@ -1,6 +1,6 @@
 # UniFi to NetBox
 
-[Deutsch](README.de.md) · [Setup and configuration](docs/guide.md) · [MIT license](LICENSE)
+[Deutsch](README.de.md) · [Downloads](https://github.com/Subnet-Zero/unifi-netbox/releases) · [Setup and configuration](docs/guide.md) · [MIT license](LICENSE)
 
 UniFi already knows which switch port my access point is plugged into. I wanted NetBox to know too, without having to type it all in again.
 

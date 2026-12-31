@@ -1,6 +1,6 @@
 # UniFi nach NetBox
 
-[English](README.md) · [Einrichtung und Einstellungen](docs/guide.de.md) · [MIT-Lizenz](LICENSE)
+[English](README.md) · [Downloads](https://github.com/Subnet-Zero/unifi-netbox/releases) · [Einrichtung und Einstellungen](docs/guide.de.md) · [MIT-Lizenz](LICENSE)
 
 UniFi weiß schon, an welchem Port meines Switches der Access Point hängt. Ich hätte das gern auch in NetBox, ohne alles noch mal abzutippen.
 
