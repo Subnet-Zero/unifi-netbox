@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unifi-netbox"
+description = "Preview and sync UniFi Network inventory to NetBox"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dynamic = ["version"]
+dependencies = []
+
+[project.scripts]
+unifi-netbox = "unifi_netbox.__main__:main"
+
+[tool.setuptools]
+packages = ["unifi_netbox"]
+include-package-data = false
+
+[tool.setuptools.dynamic]
+version = {attr = "unifi_netbox.__version__"}
+
+[tool.setuptools.package-data]
+unifi_netbox = ["config.example.toml"]
+
+[tool.ruff]
+line-length = 108
+target-version = "py311"
+
+[tool.ruff.lint]
+extend-select = ["I"]

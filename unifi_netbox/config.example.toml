@@ -1,0 +1,37 @@
+# Use HTTPS base URLs, without /api. All paths are relative to this file.
+[netbox]
+url = "https://netbox.example.org"
+site = "Lab"
+site_slug = "lab"
+token_file = "secrets/netbox"
+# ca_file = "certs/netbox-ca.pem"
+
+[unifi]
+url = "https://console.example.org"
+site = "default"
+username = "inventory"
+password_file = "secrets/unifi"
+# controller = "classic"   # Standalone Network Server, often on port 8443
+# ca_file = "certs/console-ca.pem"
+# wlans = false
+# management_ips = false
+
+# Optional. Uncomment only if you use Proxmox VE.
+# [proxmox]
+# url = "https://pve.example.org:8006"
+# token_id = "inventory@pve!sync"
+# token_file = "secrets/proxmox"
+# cluster = "Lab Cluster"
+# nodes = ["pve01"]
+# ca_file = "certs/pve-ca.pem"
+# ram_base = 1000          # NetBox RAM_BASE_UNIT, 1000 or 1024
+# disk_base = 1000         # NetBox DISK_BASE_UNIT, 1000 or 1024
+
+# Optional. One Docker context per target. Use either device or vm.
+# [[docker]]
+# context = "default"
+# device = "server"
+
+# [[docker]]
+# context = "remote"
+# vm = "apps"
