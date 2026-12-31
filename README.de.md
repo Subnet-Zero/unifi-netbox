@@ -2,7 +2,7 @@
 
 [English guide](README.md) · [MIT-Lizenz](LICENSE)
 
-Das Werkzeug übernimmt adoptierte UniFi-Geräte, Ports, VLANs, WLANs und Management-Adressen in NetBox. Proxmox VE und Docker kannst du einzeln zuschalten.
+Das Skript übernimmt UniFi-Geräte, Verkabelung, Portdaten, Netze, WLANs, Clients, DHCP-Reservierungen, Firewall-Regeln und VPN-Tunnel in NetBox. Proxmox VE und Docker kannst du einzeln zuschalten.
 
 **Der erste Lauf zeigt nur eine Vorschau.** Erst `--apply` schreibt in NetBox. Das Werkzeug löscht keine Objekte und ändert nichts an den Quellsystemen.
 
@@ -14,7 +14,7 @@ Du brauchst Python ab 3.11 unter Linux, macOS oder WSL. Die Python-Standardbibli
 python3 unifi-netbox.pyz --demo
 ```
 
-Die Demo plant einen Switch, einen Access Point und ein Gastnetz. Sie baut keine Verbindung auf.
+Die Demo zeigt unter anderem einen verkabelten Access Point, einen Drucker mit DHCP-Reservierung, eine Firewall-Regel und einen VPN-Tunnel. Sie baut keine Verbindung auf.
 
 Wenn du das **Quellcode-ZIP** hast, entpacke es und starte im Ordner dieser Anleitung `python3 -m unifi_netbox --demo`. Ersetze in allen weiteren Befehlen `python3 unifi-netbox.pyz` durch `python3 -m unifi_netbox`. Ein **Wheel** installierst du in einer virtuellen Umgebung mit `python3 -m pip install ./unifi_netbox-*.whl`. Danach genügt der Befehl `unifi-netbox`.
 
@@ -49,17 +49,56 @@ Bei unveränderten Quellen endet der zweite Lauf mit `Dry run: 0 new, 0 updates,
 | Standort | Standort, Hersteller, Gerätetypen, Rollen, Tag und Gruppen. Passende Stammdaten werden wiederverwendet. |
 | Adoptierte Geräte | Name, Modell, Rolle, Seriennummer sofern vorhanden, Firmware in der Beschreibung und eine virtuelle Schnittstelle `Mgmt` mit primärer MAC-Adresse. |
 | Ports | `Port N`, administrative Freigabe, natives VLAN und erlaubte VLANs bei den Profilen `block_all`, `auto` und `custom`. Ein gezogenes Kabel deaktiviert den Port nicht. Bei unbekannten Profilen bleiben die VLAN-Felder unverändert. |
-| Netze | VLANs in einer standortbezogenen Gruppe. Das genaueste passende Netz bestimmt die Präfixlänge der Management-Adresse. Das Werkzeug legt keine IPAM-Präfixe an. |
-| Management-Adresse | Die gemeldete IPv4- oder IPv6-Adresse wird in der globalen Routingtabelle zur primären Geräteadresse ihrer Familie. Ohne passendes Netz gilt /32 oder /128. Mit `management_ips = false` entfällt der Schritt. |
-| WLAN | SSID, Status und VLAN in der WLAN-Gruppe des Standorts. Mit `wlans = false` entfällt die Abfrage. Doppelte SSIDs am gleichen Standort stoppen den Lauf. |
+| Netze | VLANs in einer Gruppe je Standort. Für lokale IPv4- und IPv6-Netze entstehen Präfixe im globalen IPAM mit Standort und zugehörigem VLAN. WAN- und VPN-Netze bleiben dabei außen vor. |
+| Management-Adresse | Die gemeldete IPv4- oder IPv6-Adresse wird zur primären Geräteadresse ihrer Familie. Das genaueste passende lokale Netz bestimmt die Präfixlänge. Ohne Treffer gilt /32 oder /128. |
+| WLAN | SSID, Status und VLAN in der WLAN-Gruppe des Standorts. Doppelte SSIDs am gleichen Standort stoppen den Lauf. |
+| Verkabelung | NetBox-Kabel zwischen adoptierten Geräten, wenn UniFi beide Anschlüsse eindeutig meldet. Bei Funkverbindungen, widersprüchlichen Angaben oder belegten Ports entfällt das Kabel. Beim Umstecken bleibt das bisherige Kabel in NetBox erhalten. |
+| Portdaten | Gemeldete Geschwindigkeit in Kbit/s und PoE-Verbrauch in Watt in der Schnittstellenbeschreibung. Eigener Text bleibt erhalten. Fehlt ein Messwert, bleibt der letzte gültige Wert stehen. |
+| Verbundene Clients | Ein Gerät namens `client-<mac>` mit der Rolle UniFi Client, MAC-Adresse und der Schnittstelle `Client` mit den gemeldeten IP-Adressen. Die Beschreibung enthält den Clientnamen und, falls bekannt, Switch-Port oder Access Point und SSID. Eine neue zufällige MAC ergibt einen neuen Eintrag. |
+| DHCP-Reservierungen | Feste Adressen mit Status Reserviert und MAC in der Beschreibung, auch für getrennte Clients. Stimmen Reservierung und aktuelle Client- oder Management-IP überein, gibt es nur einen Eintrag. Ersetzte Client-Adressen derselben Art erhalten den Status Deprecated. Bei einer Neuvergabe kann das Skript die Adresse einem anderen Client zuordnen. |
+| Firewall | Ein inaktiver NetBox-Konfigurationskontext namens `unifi-sync-<site_slug>-firewall` je Standort. Die JSON-Daten enthalten Reihenfolge, Aktion, Protokoll, Bedingungen, Ports und Zeitplan, soweit gemeldet. Gruppen und Zonen erscheinen mit ihrer UniFi-ID. Die Vorschau zeigt die Anzahl der Regeln. |
+| VPN | NetBox-Tunnel für konfigurierte IPsec-, WireGuard-, OpenVPN-, GRE-, L2TP- und PPTP-Netze. Standort-Slug und Netz-ID kennzeichnen den Tunnel. Die Beschreibung enthält auf bis zu 200 Zeichen Name, Protokoll, gemeldete Gegenstelle und entfernte Netze. Nur eine ausdrücklich gemeldete Verbindung gilt als aktiv. Sonst lautet der Status Geplant oder Deaktiviert. Bei unbekannten Tunneltypen erscheint ein Hinweis. |
 
-WLAN-Passwörter, verbundene Clients, Verkabelung und aus dem Verbindungsstatus geschätzte Portgeschwindigkeiten bleiben außen vor. UniFi OS verwendet `/api/auth/login` und `/proxy/network/api/s/{site}/`, der klassische Server `/api/login` und `/api/s/{site}/`. Die Abfragen heißen `stat/device`, `rest/networkconf` und optional `rest/wlanconf`. Diese lokalen Schnittstellen können sich ändern. Prüfe die Vorschau nach einem Network-Update.
+### Umfang einstellen
+
+Alle UniFi-Funktionen sind standardmäßig eingeschaltet. Das gilt auch, wenn eine Option in einer vorhandenen Konfiguration fehlt. Prüfe vor dem Umstellen eines Zeitplans, wer in NetBox und in den Protokollen Clientnamen, MACs, IPs, Firewall-Regeln und VPN-Gegenstellen sehen darf. WLAN-Passwörter, VPN-Schlüssel und vollständige VPN-Konfigurationen bleiben außen vor. Das Skript spielt keine Regeln ein und baut keine Tunnel auf.
+
+Setze die gewünschte Option unter `[unifi]` auf `false`, um sie abzuschalten. In der [Vorlage](unifi_netbox/config.example.toml) steht jeder Schalter genau einmal.
+
+| Option | Funktion |
+|---|---|
+| `prefixes`, `management_ips`, `wlans` | IPAM-Präfixe, Management-Adressen und WLANs einzeln steuern. Die Masken der IP-Adressen richten sich auch bei abgeschaltetem Präfiximport nach den lokalen Netzen. |
+| `topology`, `poe`, `port_speeds` | Kabel, Leistungsaufnahme und Geschwindigkeit einzeln steuern. Bei häufig wechselnden Messwerten kannst du mit `poe = false` die Zahl der Änderungen reduzieren. |
+| `clients`, `dhcp` | Verbundene Geräte und feste DHCP-Zuordnungen getrennt steuern. Ist nur DHCP aktiv, erzeugen neue Reservierungen keine Client-Geräte. |
+| `firewall`, `vpn` | Firewall-Regeln und konfigurierte VPN-Tunnel getrennt steuern. |
+| `cleanup` | Fehlende Geräte erfassen und ihren Status ändern. |
+
+Mit `firewall_api = "auto"` liest das Skript klassische Regeln und Zonenregeln. Meldet eine Schnittstelle HTTP 404 oder 405, nutzt das Skript die andere. Bereits erfasste Regeln der fehlenden Schnittstelle bleiben erhalten. Mit `"classic"` oder `"zones"` fragst du nur eine Variante ab. Fehlende Leserechte stoppen den Lauf vor dem ersten Schreibzugriff. Hat der Controller keine Firewall-API, setze `firewall = false`.
+
+### Verschwundene Geräte
+
+Fehlt ein verwaltetes Gerät oder ein Client beim Abgleich mit `--apply`, vermerkt das Skript den ersten Fehltag in UTC am Ende des NetBox-Kommentars. Eigene Notizen bleiben erhalten. Nach 30 Tagen setzt der nächste Schreibdurchlauf den Status auf Offline. Kehrt das Gerät zurück, setzt das Skript selbst geänderte Statuswerte wieder auf Aktiv. Ein ausgeschaltetes, weiterhin adoptiertes Gerät bleibt im Bestand.
+
+Ändere die vorhandenen Zeilen unter `[unifi]`, um das Verhalten anzupassen.
+
+```toml
+cleanup = true
+cleanup_after_days = 30
+cleanup_action = "offline"
+reactivate = true
+```
+
+Du kannst 0 für sofortiges Markieren oder bis zu 3650 Tage wählen. Mit `"decommissioning"` markierst du Geräte zur Ausmusterung. Bei `reactivate = false` bleibt der Status bei der Rückkehr unverändert. Ist der Clientimport abgeschaltet, bleiben Clients von der Bereinigung ausgenommen. Eine leere Liste adoptierter Geräte oder eine abweichende gemeldete Gesamtzahl stoppt den Lauf. Das Skript löscht keine Objekte. Prüfe alte Adressen, Kabel, Dienste und Tunnel von Hand.
+
+### Schnittstellen des Controllers
+
+UniFi OS verwendet `/api/auth/login` und das Präfix `/proxy/network`. Der klassische Server nutzt `/api/login` ohne Präfix. Unter `/api/s/{site}/` liest das Skript `stat/device`, `rest/networkconf` und je nach Auswahl `rest/wlanconf`, `stat/sta`, `rest/user` und `rest/firewallrule`. Zonenregeln kommen aus `/v2/api/site/{site}/firewall-policies`. Die lokalen Schnittstellen können sich ändern. Prüfe die Vorschau nach einem Network-Update.
 
 ### Vorhandener Bestand
 
 Verwende je UniFi-Standort einen eigenen NetBox-Standort und behalte den Slug bei. Der Tag `unifi-sync-<site_slug>` markiert verwaltete Objekte. Wer ihn manuell vergibt, erlaubt dem Werkzeug, die betroffenen Felder zu ändern. Bei Konflikten mit unmarkierten Objekten, belegten Adressen oder mehrdeutigen Treffern stoppt der Lauf. Prüfe bei vorhandenen Gerätetypen die Schnittstellenvorlagen. Bei Namen wie `Mgmt` oder `Port 1` würde NetBox dieselben Ports schon beim Anlegen des Geräts erzeugen.
 
-Bei einer Umbenennung findet das Werkzeug das Gerät über die Seriennummer oder die bekannte Management-MAC wieder. Prüfe einen Gerätetausch von Hand. Eine geänderte Management-IP aktualisiert es am bestehenden Eintrag. Verschwundene Geräte und alte Dienste bleiben in NetBox.
+Bei einer Umbenennung findet das Werkzeug das Gerät über die Seriennummer oder die bekannte Management-MAC wieder. Prüfe einen Gerätetausch von Hand. Eine geänderte Management-IP aktualisiert es am bestehenden Eintrag. Für fehlende Geräte gelten die [Einstellungen zur Bereinigung](#verschwundene-geräte).
 
 ### Rechte und Zugangsdaten
 
@@ -69,6 +108,8 @@ Der NetBox-Benutzer braucht Leserechte für die betroffenen Bestände inklusive 
 |---|---|
 | Grundbestand | Standort, Tag, Hersteller, Gerätetyp, Geräterolle, Gerät, Schnittstelle, MAC-Adresse, VLAN-Gruppe, VLAN. Zum Wiederverwenden von Gerätetypen braucht er Lesezugriff auf Schnittstellenvorlagen. |
 | Management-IPs und WLANs | IP-Adresse, WLAN-Gruppe, WLAN |
+| Verkabelung und IPAM | Kabel, Präfix und IP-Adresse. Clients nutzen zusätzlich die Modelle des Grundbestands. |
+| Firewall und VPN | Konfigurationskontext und Tunnel |
 | Proxmox VE | Cluster-Typ, Cluster, virtuelle Maschine |
 | Docker | Dienst und Lesezugriff auf das Zielgerät oder die Ziel-VM |
 

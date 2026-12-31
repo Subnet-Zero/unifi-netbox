@@ -4,7 +4,11 @@ import ipaddress
 import re
 
 from .api import SyncError
+from .cleanup import cleanup
+from .clients import MARKER, host_address, import_clients
 from .plan import matches, value
+from .policies import import_firewall, import_vpns, is_vpn
+from .topology import import_topology
 
 ROLES = {
     "udm": "Gateway",
@@ -95,13 +99,12 @@ def wireless(plan, rows, mapping, vlans):
         plan.managed("wireless/wireless-lans", {"group": group, "ssid": ssid}, fields)
 
 
-def management_ip(plan, device, iface, raw, prefixes):
+def management_ip(plan, device, iface, raw, prefixes, mac):
     ip = ipaddress.ip_address(raw)
     if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local:
         plan.notes.append(f"Skipping unusable management IP on {device['name']!r}.")
         return
-    length = max((network.prefixlen for network in prefixes if ip in network), default=ip.max_prefixlen)
-    address = f"{ip}/{length}"
+    address = host_address(ip, prefixes)
     path = "ipam/ip-addresses"
     target = {"assigned_object_type": "dcim.interface", "assigned_object_id": iface["id"]}
     current = []
@@ -112,6 +115,16 @@ def management_ip(plan, device, iface, raw, prefixes):
         if matches(row, target) and other.version == ip.version:
             current.append(row)
         elif other == ip:
+            reservation = MARKER.match(row.get("description", ""))
+            if (
+                plan.is_managed(row)
+                and reservation
+                and reservation.groups() == ("DHCP", mac)
+                and row.get("assigned_object_id") is None
+                and value(row.get("status")) == "reserved"
+            ):
+                current.append(row)
+                continue
             raise SyncError(
                 f"Management IP for {device['name']!r} already in use. Check NetBox assignments."
             )
@@ -122,7 +135,7 @@ def management_ip(plan, device, iface, raw, prefixes):
         raise SyncError(f"Different primary IP for {device['name']!r}. Check the assignment.")
     if current:
         obj = current[0]
-        plan.update(path, obj, {"address": address})
+        plan.update(path, obj, {"address": address, **target})
     else:
         obj = plan.managed(path, {"address": address, "vrf": None}, target, {"status": "active"})
     plan.update("dcim/devices", device, {primary: obj["id"]})
@@ -133,6 +146,7 @@ def hardware(plan, devices, mapping, vlans, prefixes, manage_ips):
         raise SyncError("UniFi: no adopted devices. Check site and read permissions.")
     manufacturer = plan.reference("dcim/manufacturers", {"slug": "ubiquiti"}, {"name": "Ubiquiti"})
     names, serials, macs = set(), set(), set()
+    client_role = plan.find("dcim/device-roles", slug="unifi-client")
     for source in devices:
         model = source["model"]
         mac = source["mac"].upper()
@@ -170,6 +184,8 @@ def hardware(plan, devices, mapping, vlans, prefixes, manage_ips):
             fields["description"] = f"UniFi {model}, Firmware {source['version']}"[:200]
         key = {"site": plan.site, "name": name}
         existing = plan.find("dcim/devices", **key)
+        if existing and client_role and value(existing.get("role")) == client_role["id"]:
+            raise SyncError(f"Device name {name!r} belongs to a network client. Check the UniFi name.")
         if serial:
             identity = {"site": plan.site, "serial": serial}
             by_serial = plan.find("dcim/devices", **identity)
@@ -214,6 +230,7 @@ def hardware(plan, devices, mapping, vlans, prefixes, manage_ips):
                         "Resolve the device type's interface names before importing."
                     )
         device = plan.managed("dcim/devices", key, fields, {"status": "active"})
+        plan.observed_devices.add(device["id"])
         iface = plan.managed(
             "dcim/interfaces",
             {"device": device["id"], "name": "Mgmt"},
@@ -228,7 +245,7 @@ def hardware(plan, devices, mapping, vlans, prefixes, manage_ips):
         obj = plan.managed("dcim/mac-addresses", {"mac_address": mac}, target)
         plan.update("dcim/interfaces", iface, {"primary_mac_address": obj["id"]})
         if manage_ips and source.get("ip"):
-            management_ip(plan, device, iface, source["ip"], prefixes)
+            management_ip(plan, device, iface, source["ip"], prefixes, mac)
         indices = set()
         for port in source.get("port_table") or []:
             idx = port.get("port_idx")
@@ -245,15 +262,44 @@ def hardware(plan, devices, mapping, vlans, prefixes, manage_ips):
             )
 
 
+def local_prefixes(plan, rows, mapping, vlans, enabled):
+    result = set()
+    for row in rows:
+        if row.get("purpose") == "wan" or is_vpn(row):
+            continue
+        for key in ("ip_subnet", "ipv6_subnet"):
+            if not row.get(key):
+                continue
+            network = ipaddress.ip_network(row[key], strict=False)
+            if network.prefixlen == 0 or network in result:
+                raise SyncError("Duplicate or default local subnet. Check the selected UniFi site.")
+            result.add(network)
+            if not enabled:
+                continue
+            fields = {"vlan": vlans.get(mapping[row["_id"]]), "description": row["name"][:200]}
+            scope = {"scope_type": "dcim.site", "scope_id": plan.site}
+            keys = {"prefix": str(network), "vrf": None}
+            existing = plan.find("ipam/prefixes", **keys)
+            if existing and not matches(existing, scope):
+                raise SyncError(f"Global prefix {network} has another scope. Check IPAM.")
+            plan.managed("ipam/prefixes", {**keys, **scope}, fields, {"status": "active"})
+    return list(result)
+
+
 def import_unifi(plan, source, options):
     rows = source.networks()
     mapping, vlans = networks(plan, rows)
-    manage_ips = options.get("management_ips", True)
-    prefixes = [
-        ipaddress.ip_network(n["ip_subnet"], strict=False)
-        for n in rows
-        if manage_ips and n.get("ip_subnet")
-    ]
-    hardware(plan, source.devices(), mapping, vlans, prefixes, manage_ips)
+    prefixes = []
+    if any(options.get(key, True) for key in ("prefixes", "management_ips", "clients", "dhcp")):
+        prefixes = local_prefixes(plan, rows, mapping, vlans, options.get("prefixes", True))
+    devices = source.devices()
+    hardware(plan, devices, mapping, vlans, prefixes, options.get("management_ips", True))
+    import_topology(plan, devices, options)
     if options.get("wlans", True):
         wireless(plan, source.wlans(), mapping, vlans)
+    import_clients(plan, source, options, prefixes, devices)
+    if options.get("firewall", True):
+        import_firewall(plan, source, options.get("firewall_api", "auto"))
+    if options.get("vpn", True):
+        import_vpns(plan, rows)
+    cleanup(plan, options)

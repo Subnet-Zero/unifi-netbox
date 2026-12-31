@@ -26,6 +26,22 @@ def initialize(path):
     print(f"Created {path}. Edit the URLs, site and username, then run --setup.")
 
 
+SWITCHES = (
+    "wlans",
+    "management_ips",
+    "prefixes",
+    "clients",
+    "dhcp",
+    "topology",
+    "poe",
+    "port_speeds",
+    "firewall",
+    "vpn",
+    "cleanup",
+    "reactivate",
+)
+
+
 def section(name, data, required, optional=()):
     if not isinstance(data, dict) or set(data) - set(required) - set(optional):
         raise SyncError(f"{name}: unknown option. Compare with config.example.toml.")
@@ -33,8 +49,14 @@ def section(name, data, required, optional=()):
         if key not in data:
             raise SyncError(f"{name}: missing {key}.")
     for key, value in data.items():
-        if key in ("wlans", "management_ips"):
+        if key in SWITCHES:
             valid = isinstance(value, bool)
+        elif key == "cleanup_after_days":
+            valid = type(value) is int and 0 <= value <= 3650
+        elif key == "cleanup_action":
+            valid = value in ("offline", "decommissioning")
+        elif key == "firewall_api":
+            valid = value in ("auto", "classic", "zones")
         elif key in ("ram_base", "disk_base"):
             valid = type(value) is int and value in (1000, 1024)
         elif key == "controller":
@@ -70,7 +92,15 @@ def load(path):
         "unifi",
         config.get("unifi", {}),
         ("url", "username", "password_file"),
-        ("site", "ca_file", "wlans", "management_ips", "controller"),
+        (
+            *SWITCHES,
+            "site",
+            "ca_file",
+            "controller",
+            "cleanup_after_days",
+            "cleanup_action",
+            "firewall_api",
+        ),
     )
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", config["unifi"].get("site", "default")):
         raise SyncError("unifi: enter the internal site key.")

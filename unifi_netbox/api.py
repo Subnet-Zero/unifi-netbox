@@ -13,6 +13,12 @@ class SyncError(RuntimeError):
     """An actionable message without credentials or raw response bodies."""
 
 
+class APIError(SyncError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 def secret(path):
     path = Path(path)
     try:
@@ -100,7 +106,9 @@ class API:
                         409: "Check for a conflicting object on the target.",
                         429: "Rate limit reached. Wait before retrying.",
                     }.get(response.status, "Check the base URL and server logs.")
-                    raise SyncError(f"{self.label} {method} {path}: HTTP {response.status}. {hint}")
+                    raise APIError(
+                        response.status, f"{self.label} {method} {path}: HTTP {response.status}. {hint}"
+                    )
                 version = response.headers.get("API-Version")
                 if self.label == "NetBox" and version:
                     parts = version.split(".")

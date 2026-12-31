@@ -13,8 +13,24 @@ username = "inventory"
 password_file = "secrets/unifi"
 # controller = "classic"   # Standalone Network Server, often on port 8443
 # ca_file = "certs/console-ca.pem"
-# wlans = false
-# management_ips = false
+# Set individual switches to false to skip them. Check who can read NetBox first.
+wlans = true
+management_ips = true
+prefixes = true
+topology = true
+poe = true
+port_speeds = true
+clients = true
+dhcp = true
+firewall = true
+firewall_api = "auto"        # auto, classic, zones
+vpn = true
+
+# Missing devices and clients. No objects are deleted.
+cleanup = true
+cleanup_after_days = 30      # 0 = immediately, maximum 3650
+cleanup_action = "offline"   # offline or decommissioning
+reactivate = true            # restore devices marked by this sync on return
 
 # Optional. Uncomment only if you use Proxmox VE.
 # [proxmox]

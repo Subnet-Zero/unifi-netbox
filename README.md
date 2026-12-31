@@ -2,7 +2,7 @@
 
 [Deutsche Anleitung](README.de.md) · [MIT license](LICENSE)
 
-Preview a UniFi Network site in NetBox and keep its inventory up to date. The tool reads adopted devices, switch ports, VLANs, wireless LANs and management IPs. Proxmox VE and Docker are optional.
+Preview a UniFi Network site in NetBox and keep its inventory up to date. The tool reads adopted devices, cabling, port measurements, networks, Wi-Fi, clients, DHCP reservations, firewall rules and VPN tunnels. Proxmox VE and Docker are optional.
 
 **The default run only reads inventory.** Only `--apply` writes to NetBox. The tool never deletes objects or changes the source systems.
 
@@ -14,7 +14,7 @@ Use Python 3.11 or later on Linux, macOS or WSL. The app needs no third-party Py
 python3 unifi-netbox.pyz --demo
 ```
 
-The demo plans a switch, an access point and a guest network. It uses no credentials or network connections.
+The demo includes a wired access point, a printer with a DHCP reservation, a firewall rule and a VPN tunnel. It uses no credentials or network connections.
 
 If you have the **source ZIP**, extract it and run `python3 -m unifi_netbox --demo` from the directory containing this README. Substitute `python3 -m unifi_netbox` for `python3 unifi-netbox.pyz` throughout. For a **wheel**, install it in a virtual environment with `python3 -m pip install ./unifi_netbox-*.whl` and use the command `unifi-netbox`.
 
@@ -49,17 +49,56 @@ With unchanged sources, the second run should end with `Dry run: 0 new, 0 update
 | Site | Reuse or create the site, manufacturer, device types, roles, tag and groups. |
 | Adopted hardware | Name, model, role, serial if supplied, firmware in the description, and a virtual `Mgmt` interface with its primary MAC. |
 | Ports | `Port N`, administrative state, native VLAN and tagged VLANs for `block_all`, `auto` and `custom` profiles. A disconnected cable does not disable a port. Unknown profiles leave VLAN fields untouched. |
-| Networks | VLANs within a site-scoped VLAN group. Subnets determine the most specific prefix length for management addresses. No IPAM prefixes are created. |
-| Management address | The reported IPv4 or IPv6 address in the global routing table becomes the device's primary address for that family. Fallback prefix lengths are /32 and /128. Use `management_ips = false` to skip this step. |
-| Wi-Fi | SSID, status and VLAN in the site's wireless group. Use `wlans = false` to skip the query. Duplicate SSIDs within a site stop the import. |
+| Networks | The sync groups VLANs by site and creates IPv4 and IPv6 prefixes in global IPAM with the matching site and VLAN. It skips WAN and VPN subnets. |
+| Management address | The reported IPv4 or IPv6 address becomes the primary address for its family on the device. The most specific local subnet determines the mask. Without a match, the sync uses /32 or /128. |
+| Wi-Fi | SSID, status and VLAN in the site's wireless group. Duplicate SSIDs within a site stop the import. |
+| Cabling | Physical connections between adopted devices as NetBox cables. Both ports must be identifiable. The sync skips wireless uplinks, ambiguous reports and occupied ports. It leaves existing cables in place when a connection moves. |
+| Port readings | Reported link speed in Kbit/s and a PoE reading in watts in the interface description. The sync keeps other text and the last valid reading when a measurement is missing. |
+| Connected clients | A device named `client-<mac>` with the role UniFi Client, a MAC address and a `Client` interface with its reported addresses. The description includes the client name and, when available, the switch port or access point and SSID. A new randomized MAC produces a new record. |
+| DHCP reservations | Fixed addresses with status Reserved and a MAC in the description, even for offline clients. A matching live or management address uses the same IP record. When a client changes address, replaced records of the same kind are marked Deprecated. The sync can reassign a former client address when DHCP reuses it. |
+| Firewall | An inactive, site-specific NetBox config context named `unifi-sync-<site_slug>-firewall`. Its JSON records rule order, action, protocol, criteria, ports and schedule when reported. Group and zone references use controller IDs. The preview shows rule counts. |
+| VPN | NetBox tunnels for configured IPsec, WireGuard, OpenVPN, GRE, L2TP and PPTP networks. The site slug and network ID identify the tunnel. The description shows the name, protocol, reported peer and remote networks within 200 characters. Only an explicit connection report sets Active. Otherwise the status is Planned or Disabled. Unknown tunnel types produce a note. |
 
-The tool excludes Wi-Fi passwords, connected clients, cabling and inferred link speeds. It uses local controller endpoints. UniFi OS uses `/api/auth/login` and `/proxy/network/api/s/{site}/`. The classic server uses `/api/login` and `/api/s/{site}/`. The read endpoints are `stat/device`, `rest/networkconf` and optionally `rest/wlanconf`. Check the preview after a Network update because these endpoints can change.
+### Choose what to import
+
+All UniFi features default to on, including when a setting is absent. Before updating an existing schedule, consider who can see client names, MACs, IPs, firewall policies and VPN peers in NetBox and your logs. The sync omits Wi-Fi passwords, VPN keys and raw VPN configurations. It never deploys rules or establishes tunnels.
+
+Set any of these options to `false` under `[unifi]` to skip it. The [example configuration](unifi_netbox/config.example.toml) contains each switch once.
+
+| Option | What it controls |
+|---|---|
+| `prefixes`, `management_ips`, `wlans` | IPAM prefixes, management addresses and wireless LANs, independently. Address masks still use local subnets when prefix creation is off. |
+| `topology`, `poe`, `port_speeds` | Physical cables, power readings and link speeds, independently. Turn off PoE to avoid frequent changes from fluctuating readings. |
+| `clients`, `dhcp` | Connected devices and fixed DHCP mappings, independently. With only DHCP enabled, new reservations do not create client devices. |
+| `firewall`, `vpn` | Firewall inventory and configured VPN tunnels, independently. |
+| `cleanup` | Missing-device tracking and status changes. |
+
+The default `firewall_api = "auto"` reads classic rules and zone policies. If one endpoint returns HTTP 404 or 405, the sync uses the other and retains any previously imported rules from the unavailable API. To query only one API, choose `"classic"` or `"zones"`. Permission failures stop the import before writing. If the controller has no firewall API, set `firewall = false`.
+
+### Missing devices
+
+By default, the first applied run that no longer sees a managed device or client records the UTC date in a marker at the end of its NetBox comments. Existing notes stay intact. After 30 days, a subsequent applied run marks it Offline. A returning device becomes Active again if the sync changed its status. A disconnected but still adopted device remains in the inventory.
+
+Adjust the existing lines under `[unifi]` to change this behavior.
+
+```toml
+cleanup = true
+cleanup_after_days = 30
+cleanup_action = "offline"
+reactivate = true
+```
+
+Choose 0 for immediate action or up to 3650 days. Choose `"decommissioning"` to mark equipment for retirement. Set `reactivate = false` to leave the status unchanged on return. Disabling client imports also excludes clients from cleanup. An empty list of adopted devices or a mismatched reported total stops the run. The sync never removes objects. Review old addresses, cables, services and tunnels manually.
+
+### Controller APIs
+
+UniFi OS uses `/api/auth/login` and the prefix `/proxy/network`. The classic server uses `/api/login` and no prefix. Under `/api/s/{site}/`, the sync reads `stat/device`, `rest/networkconf` and, when enabled, `rest/wlanconf`, `stat/sta`, `rest/user` and `rest/firewallrule`. Zone policies use `/v2/api/site/{site}/firewall-policies`. These local endpoints can change. Run the preview after a Network update.
 
 ### Existing inventory
 
 Use a distinct NetBox site and a stable slug for each UniFi site. The tag `unifi-sync-<site_slug>` identifies managed objects. Adding it manually authorizes changes to the matching fields. Matching reference data can be shared. The tool stops on untagged inventory conflicts, occupied addresses or ambiguous matches. Check device type interface templates for names such as `Mgmt` and `Port 1` before importing. NetBox creates those interfaces automatically.
 
-A device rename normally follows its serial number or existing management MAC. Check hardware replacements manually. When a managed IP changes, its address is updated in place. Removed devices, old services and entries that disappear from the source remain in NetBox.
+A device rename normally follows its serial number or existing management MAC. Check hardware replacements manually. When a managed IP changes, its address is updated in place. The [cleanup settings](#missing-devices) control what happens when devices disappear.
 
 ### Permissions and credentials
 
@@ -69,6 +108,8 @@ Give the integration account read access to all relevant objects at the site, in
 |---|---|
 | Base inventory | Site, Tag, Manufacturer, Device Type, Device Role, Device, Interface, MAC Address, VLAN Group, VLAN. Read Interface Templates when reusing device types. |
 | Management IPs and Wi-Fi | IP Address, Wireless LAN Group, Wireless LAN |
+| Cabling and IPAM | Cable, Prefix and IP Address. Clients also use the base inventory models. |
+| Firewall and VPN | Config Context and Tunnel |
 | Proxmox VE | Cluster Type, Cluster, Virtual Machine |
 | Docker | Service and read access to the parent device or VM |
 

@@ -45,10 +45,17 @@ class Fixture(BaseHTTPRequestHandler):
             if data != {"username": "inventory", "password": "unifi-test"}:
                 return self.send({"error": "Login"}, 401)
             return self.send({}, login=True)
+        if path.startswith(("/proxy/network/v2/api/site/campus/", "/v2/api/site/campus/")):
+            if self.headers.get("Cookie") != "session=test":
+                return self.send({}, 403)
+            return self.send(service.network.get("firewall-policies", []), service.policy_status)
         if path.startswith(("/proxy/network/api/s/campus/", "/api/s/campus/")):
             if self.headers.get("Cookie") != "session=test":
                 return self.send({}, 403)
-            return self.send({"data": service.network[path.split("/campus/")[1]]})
+            key = path.split("/campus/")[1]
+            if key not in service.network:
+                return self.send({}, 404)
+            return self.send({"data": service.network[key], "meta": service.meta.get(key, {})})
         if path.startswith("/api2/"):
             if self.headers.get("Authorization") != "PVEAPIToken=test@pve!read=pve-test":
                 return self.send({}, 403)
@@ -93,7 +100,9 @@ class Fixture(BaseHTTPRequestHandler):
         for key in ("mode", "status"):
             if key in data:
                 data[key] = {"value": data[key]}
-        for key in ("tags", "tagged_vlans"):
+        for key in ("tags", "tagged_vlans", "sites"):
+            if key == "tags" and path.startswith("/api/extras/config-contexts/"):
+                continue
             if key in data:
                 data[key] = [{"id": t} for t in reversed(data[key])]
         if self.command == "POST":
@@ -166,7 +175,12 @@ echo '{"Names":"worker","Ports":"9000/tcp"}'
         s.db, s.calls, s.writes, s.counter = {}, [], [], 0
         s.nb_version = "4.7"
         s.pve_error = s.redirect = False
+        s.meta = {}
+        s.policy_status = 200
         s.network = {
+            "stat/sta": [],
+            "rest/user": [],
+            "rest/firewallrule": [],
             "stat/device": [
                 {
                     "adopted": True,
@@ -250,6 +264,372 @@ ca_file = "ca.pem"
             self.assertNotIn(marker, output + repr(self.server.writes))
         return output
 
+    def test_prefixes_match_local_dual_stack_networks(self):
+        networks = self.server.network["rest/networkconf"]
+        networks[0]["ipv6_subnet"] = "2001:db8:1::1/64"
+        networks.append({"_id": "wan", "name": "ISP", "purpose": "wan", "ip_subnet": "198.51.100.1/24"})
+        self.execute("--apply")
+        prefixes = self.server.db["/api/ipam/prefixes/"]
+        self.assertEqual({p["prefix"] for p in prefixes}, {"192.0.2.0/24", "2001:db8:1::/64"})
+        self.assertTrue(all(p["scope_type"] == "dcim.site" for p in prefixes))
+        self.assertEqual(prefixes[0]["vlan"], {"id": self.server.db["/api/ipam/vlans/"][0]["id"]})
+        self.server.writes.clear()
+        self.execute("--apply")
+        self.assertFalse(self.server.writes)
+
+    def test_foreign_global_prefix_not_overwritten(self):
+        self.server.db["/api/ipam/prefixes/"] = [{"id": 99, "prefix": "192.0.2.0/24", "scope_id": 404}]
+        self.execute("--apply", code=1)
+        self.assertFalse(self.server.writes)
+
+    def test_dhcp_for_an_adopted_device_stays_on_its_primary_address(self):
+        switch = self.server.network["stat/device"][0]
+        self.server.network["rest/user"] = [
+            {"mac": switch["mac"], "use_fixedip": True, "fixed_ip": switch["ip"]}
+        ]
+        self.execute("--apply")
+        (ip,) = self.server.db["/api/ipam/ip-addresses/"]
+        self.assertEqual(ip["status"]["value"], "reserved")
+        self.assertEqual(ip["id"], self.server.db["/api/dcim/devices/"][0]["primary_ip4"]["id"])
+        self.server.writes.clear()
+        self.execute("--apply")
+        self.assertFalse(self.server.writes)
+        self.server.network["rest/user"].clear()
+        self.execute("--apply")
+        self.assertEqual(ip["status"]["value"], "active")
+
+    def test_unassigned_reservation_for_a_new_device_becomes_its_management_ip(self):
+        switch = self.server.network["stat/device"][0]
+        self.server.network["rest/user"] = [
+            {"mac": switch["mac"], "use_fixedip": True, "fixed_ip": switch["ip"]}
+        ]
+        self.execute("--apply", extra="management_ips = false")
+        (ip,) = self.server.db["/api/ipam/ip-addresses/"]
+        self.assertIsNone(ip.get("assigned_object_id"))
+        self.execute("--apply")
+        self.assertEqual(ip["id"], self.server.db["/api/dcim/devices/"][0]["primary_ip4"]["id"])
+
+    def test_default_clients_dhcp_and_reuse(self):
+        source = self.server.network
+        mac = "02:00:00:00:09:01"
+        source["stat/sta"] = [{"mac": mac, "hostname": "printer", "ip": "192.0.2.31", "is_wired": True}]
+        source["rest/user"] = [
+            {"mac": mac, "use_fixedip": True, "fixed_ip": "192.0.2.31"},
+            {"mac": "02:00:00:00:09:02", "use_fixedip": True, "fixed_ip": "192.0.2.32"},
+            {"mac": "02:00:00:00:09:03", "use_fixedip": False, "fixed_ip": "192.0.2.33"},
+        ]
+        self.execute("--apply")
+        db = self.server.db
+        self.assertEqual(len(db["/api/dcim/devices/"]), 2)
+        addresses = {row["address"]: row for row in db["/api/ipam/ip-addresses/"]}
+        self.assertEqual(set(addresses), {"192.0.2.3/24", "192.0.2.31/24", "192.0.2.32/24"})
+        self.assertEqual(addresses["192.0.2.31/24"]["status"]["value"], "reserved")
+        self.assertIn("printer", addresses["192.0.2.31/24"]["description"])
+        self.assertTrue(addresses["192.0.2.31/24"]["assigned_object_id"])
+        self.assertIsNone(addresses["192.0.2.32/24"].get("assigned_object_id"))
+        self.server.writes.clear()
+        self.execute("--apply")
+        self.assertFalse(self.server.writes)
+
+    def test_client_address_does_not_take_over_existing_inventory(self):
+        self.server.network["stat/sta"] = [{"mac": "02:00:00:00:09:01", "ip": "192.0.2.31"}]
+        self.server.db["/api/ipam/ip-addresses/"] = [{"id": 300, "address": "192.0.2.31/32"}]
+        self.execute("--apply", code=1)
+        self.assertFalse(self.server.writes)
+
+    def test_security_inventory_is_inactive_and_strips_secrets(self):
+        network = self.server.network
+        network["rest/firewallrule"] = [
+            {"_id": "1", "name": "guest", "action": "drop", "ruleset": "LAN_IN", "x_key": "KEY_PRIVATE"}
+        ]
+        network["firewall-policies"] = [
+            {
+                "name": "DNS",
+                "action": "ALLOW",
+                "source": {"zone_id": "lan", "secret": "KEY_PRIVATE"},
+                "destination": {"port": "53"},
+                "password": "KEY_PRIVATE",
+            }
+        ]
+        network["rest/networkconf"].append(
+            {
+                "_id": "vpn1",
+                "name": "Branch",
+                "purpose": "site-vpn",
+                "vpn_type": "ipsec-vpn",
+                "enabled": True,
+                "ipsec_peer_ip": "203.0.113.1",
+                "x_ipsec_pre_shared_key": "KEY_PRIVATE",
+            }
+        )
+        output = self.execute("--apply")
+        ctx = self.server.db["/api/extras/config-contexts/"][0]
+        self.assertFalse(ctx["is_active"])
+        self.assertIn("LAN_IN", str(ctx["data"]))
+        self.assertIn("DNS", str(ctx["data"]))
+        self.assertIn("53", str(ctx["data"]))
+        tunnel = self.server.db["/api/vpn/tunnels/"][0]
+        self.assertEqual(tunnel["encapsulation"], "ipsec-tunnel")
+        self.assertIn("203.0.113.1", tunnel["description"])
+        self.assertNotIn("KEY_PRIVATE", repr(self.server.writes) + output)
+        self.server.writes.clear()
+        self.execute("--apply")
+        self.assertFalse(self.server.writes)
+        network["firewall-policies"][0]["action"] = "BLOCK"
+        self.execute("--apply")
+        self.assertEqual(len(self.server.writes), 1)
+        self.assertIn("BLOCK", str(ctx["data"]))
+
+    def test_optional_reads_and_cleanup_can_be_disabled(self):
+        self.server.network["rest/networkconf"].append(
+            {"_id": "wg", "name": "Home", "purpose": "vpn-client", "vpn_type": "wireguard-client"}
+        )
+        self.execute(
+            "--apply",
+            extra="""clients = false
+dhcp = false
+firewall = false
+vpn = false
+prefixes = false
+topology = false
+poe = false
+port_speeds = false
+cleanup = false
+""",
+        )
+        paths = " ".join(path for _, path in self.server.calls)
+        for key in (
+            "stat/sta",
+            "rest/user",
+            "firewall",
+            "tunnels",
+            "prefixes",
+            "cables",
+            "config-contexts",
+        ):
+            self.assertNotIn(key, paths)
+
+    def test_permission_failure_stops_all_writes(self):
+        self.server.policy_status = 403
+        self.assertIn("403", self.execute("--apply", code=1))
+        self.assertFalse(self.server.writes)
+
+    def test_cleanup_reactivates_only_owned_missing_devices(self):
+        devices = self.server.network["stat/device"]
+        devices.append({"name": "second", "mac": "02:00:00:00:00:09", "model": "AP", "adopted": True})
+        self.execute("--apply")
+        missing = devices.pop()
+        rows = self.server.db["/api/dcim/devices/"]
+        item = rows[1]
+        item["comments"] = "Keep my notes"
+        rows.append({"id": 400, "name": "manual", "status": "active", "site": item["site"]})
+        rows.append({**item, "id": 401, "name": "remote", "site": {"id": 909}})
+        self.server.writes.clear()
+        self.execute()
+        self.assertFalse(self.server.writes)
+        self.execute("--apply")
+        self.assertEqual(item["status"]["value"], "active")
+        self.assertIn("missing", item["comments"])
+        self.assertEqual(len(self.server.writes), 1)
+        self.execute("--apply", extra='cleanup_after_days = 0\ncleanup_action = "decommissioning"')
+        self.assertEqual(item["status"]["value"], "decommissioning")
+        devices.append(missing)
+        self.execute("--apply")
+        self.assertEqual(item["status"]["value"], "active")
+        self.assertEqual(item["comments"], "Keep my notes")
+        self.assertTrue(all(method != "DELETE" for method, _, _ in self.server.writes))
+
+    def test_auto_fallback_preserves_unread_zones(self):
+        self.server.network["firewall-policies"] = [{"name": "Office", "action": "ALLOW"}]
+        self.execute("--apply")
+        self.server.writes.clear()
+        self.server.policy_status = 404
+        self.server.network["rest/firewallrule"] = [{"name": "guest", "action": "drop"}]
+        output = self.execute("--apply")
+        self.assertIn("only the classic", output)
+        data = self.server.db["/api/extras/config-contexts/"][0]["data"]["unifi_firewall"]
+        self.assertEqual(data["zones"][0]["name"], "Office")
+        self.assertEqual(data["classic"][0]["name"], "guest")
+        self.server.writes.clear()
+        self.execute("--apply", extra='firewall_api = "zones"', code=1)
+        self.assertFalse(self.server.writes)
+
+    def test_foreign_firewall_context_cannot_be_activated_or_overwritten(self):
+        self.server.network["rest/firewallrule"] = [{"name": "Guest", "action": "drop"}]
+        self.execute("--apply")
+        ctx = self.server.db["/api/extras/config-contexts/"][0]
+        self.server.network["rest/firewallrule"].clear()
+        for field, altered in (
+            ("is_active", True),
+            ("sites", [{"id": 404}]),
+            ("tags", []),
+            ("data", {"custom": "keep"}),
+            ("description", "other"),
+        ):
+            before = ctx[field]
+            ctx[field] = altered
+            self.server.writes.clear()
+            self.execute("--apply", code=1)
+            self.assertFalse(self.server.writes)
+            ctx[field] = before
+
+    def test_firewall_order_and_negative_priority_are_data(self):
+        self.server.network["firewall-policies"] = [
+            {"name": "DNS", "action": "ALLOW", "index": -1},
+            {"name": "Default", "action": "BLOCK", "index": 20},
+        ]
+        output = self.execute("--apply", extra='firewall_api = "zones"')
+        self.assertFalse(any("firewallrule" in path for _, path in self.server.calls))
+        self.assertNotIn("DNS", output)
+        rules = self.server.db["/api/extras/config-contexts/"][0]["data"]["unifi_firewall"]["zones"]
+        self.assertEqual([r["index"] for r in rules], [-1, 20])
+
+    def test_dynamic_client_ip_reuse_stays_with_current_mac(self):
+        client = {
+            "mac": "02:00:00:00:09:01",
+            "ip": "192.0.2.31",
+            "ipv6_addresses": ["fe80::a", "2001:db8::1"],
+        }
+        self.server.network["stat/sta"] = [client]
+        self.execute("--apply")
+        items = self.server.db["/api/ipam/ip-addresses/"]
+        self.assertEqual(len(items), 3)
+        ip = next(row for row in items if row["address"] == "192.0.2.31/24")
+        old_port = ip["assigned_object_id"]
+        client["ip"] = "192.0.2.32"
+        self.execute("--apply")
+        self.assertEqual(ip["status"]["value"], "deprecated")
+        self.server.network["stat/sta"].append({"mac": "02:00:00:00:09:02", "ip": "192.0.2.31"})
+        self.execute("--apply")
+        self.assertNotEqual(ip["assigned_object_id"], old_port)
+        self.assertEqual(ip["status"]["value"], "active")
+        self.assertEqual(len(items), 4)
+
+    def test_clients_and_dhcp_switches_are_independent(self):
+        row = {
+            "mac": "02:00:00:00:09:01",
+            "ip": "192.0.2.31",
+            "fixed_ip": "192.0.2.31",
+            "use_fixedip": True,
+        }
+        self.server.network["stat/sta"] = [row]
+        self.server.network["rest/user"] = [row]
+        self.execute("--apply", extra="clients = false")
+        self.assertFalse(any("stat/sta" in path for _, path in self.server.calls))
+        ip = self.server.db["/api/ipam/ip-addresses/"][-1]
+        self.assertIsNone(ip.get("assigned_object_id"))
+        self.server.calls.clear()
+        self.execute("--apply", extra="dhcp = false")
+        self.assertFalse(any("rest/user" in path for _, path in self.server.calls))
+        self.assertTrue(ip.get("assigned_object_id"))
+        self.assertEqual(ip["status"]["value"], "reserved")
+        self.server.writes.clear()
+        self.execute("--apply", extra="clients = false\ncleanup_after_days = 0")
+        self.assertFalse(self.server.writes)
+
+    def test_conflicting_reservations_fail_before_apply(self):
+        self.server.network["rest/user"] = [
+            {"mac": f"02:00:00:00:09:0{i}", "fixed_ip": "192.0.2.31", "use_fixedip": True} for i in (1, 2)
+        ]
+        self.execute("--apply", code=1)
+        self.assertFalse(self.server.writes)
+
+    def test_network_and_broadcast_client_ips_rejected_before_writes(self):
+        for ip in ("192.0.2.0", "192.0.2.255"):
+            self.server.network["stat/sta"] = [{"mac": "02:00:00:00:09:01", "ip": ip}]
+            self.execute("--apply", code=1)
+            self.assertFalse(self.server.writes)
+
+    def test_duplicated_device_name_cannot_change_a_switch_into_a_client(self):
+        self.server.network["stat/device"][0]["name"] = "client-020000000901"
+        self.server.network["stat/sta"] = [{"mac": "02:00:00:00:09:01", "ip": "192.0.2.31"}]
+        self.execute("--apply", code=1)
+        self.assertFalse(self.server.writes)
+
+    def test_cleanup_respects_manual_status_and_disabled_reactivation(self):
+        self.server.network["stat/sta"] = [{"mac": "02:00:00:00:09:01"}]
+        self.execute("--apply")
+        client = self.server.db["/api/dcim/devices/"][-1]
+        gone = self.server.network["stat/sta"].pop()
+        self.execute("--apply", extra="cleanup_after_days = 0")
+        self.assertEqual(client["status"]["value"], "offline")
+        self.server.network["stat/sta"].append(gone)
+        self.execute("--apply", extra="reactivate = false")
+        self.assertEqual(client["status"]["value"], "offline")
+        self.assertFalse(client["comments"])
+        client["status"] = {"value": "failed"}
+        self.server.network["stat/sta"].clear()
+        self.server.writes.clear()
+        self.execute("--apply", extra="cleanup_after_days = 0")
+        self.assertFalse(self.server.writes)
+
+    def test_partial_controller_result_stops_cleanup(self):
+        self.server.network["stat/sta"] = [{"mac": "02:00:00:00:09:01"}]
+        self.execute("--apply")
+        self.server.writes.clear()
+        self.server.network["stat/sta"].clear()
+        self.server.meta["stat/sta"] = {"rc": "ok", "count": 1}
+        self.assertIn("incomplete", self.execute("--apply", code=1, extra="cleanup_after_days = 0"))
+        self.assertFalse(self.server.writes)
+
+    def test_cleanup_does_not_run_on_empty_device_list(self):
+        self.execute("--apply")
+        self.server.writes.clear()
+        self.server.network["stat/device"].clear()
+        self.execute("--apply", code=1, extra="cleanup_after_days = 0")
+        self.assertFalse(self.server.writes)
+
+    def test_grace_period_uses_first_missing_day(self):
+        from datetime import UTC, datetime, timedelta
+
+        clients = self.server.network["stat/sta"]
+        clients.append({"mac": "02:00:00:00:09:01"})
+        self.execute("--apply")
+        client = self.server.db["/api/dcim/devices/"][-1]
+        clients.clear()
+        start = datetime(2026, 9, 1, tzinfo=UTC)
+        with patch("unifi_netbox.cleanup.datetime") as clock:
+            clock.now.return_value = start
+            self.execute("--apply")
+            self.server.writes.clear()
+            clock.now.return_value = start + timedelta(days=29)
+            self.execute("--apply")
+            self.assertFalse(self.server.writes)
+            clock.now.return_value = start + timedelta(days=30)
+            self.execute("--apply")
+            self.assertEqual(client["status"]["value"], "offline")
+            self.assertIn("2026-09-01", client["comments"])
+
+    def test_invalid_cleanup_config_stops_before_connecting(self):
+        for setting in (
+            "cleanup_after_days = -1",
+            "cleanup_after_days = true",
+            "cleanup_after_days = 3651",
+            'cleanup_action = "unknown"',
+            'dhcp = "no"',
+        ):
+            self.execute("--apply", code=1, extra=setting)
+        self.assertFalse(self.server.calls)
+
+    def test_managed_vpn_keeps_identity_after_rename(self):
+        row = {
+            "_id": "wg1",
+            "name": "VPN",
+            "purpose": "vpn-client",
+            "vpn_type": "wireguard-client",
+            "wireguard_client_peer_ip": "vpn.example.org",
+            "x_wireguard_private_key": "KEY_PRIVATE",
+        }
+        self.server.network["rest/networkconf"].append(row)
+        output = self.execute("--apply")
+        self.assertNotIn("KEY_PRIVATE", output + repr(self.server.writes))
+        row.update(name="Office", enabled=False)
+        self.execute("--apply")
+        (tunnel,) = self.server.db["/api/vpn/tunnels/"]
+        self.assertEqual(tunnel["status"]["value"], "disabled")
+        self.assertEqual(tunnel["encapsulation"], "wireguard")
+        self.assertIn("Office", tunnel["description"])
+
     def test_preview_on_empty_inventory_is_read_only(self):
         output = self.execute()
         self.assertIn("Dry run", output)
@@ -327,7 +707,9 @@ ca_file = "ca.pem"
         self.assertFalse(self.server.writes)
 
     def test_optional_fields_can_be_disabled(self):
-        self.execute("--apply", extra="wlans = false\nmanagement_ips = false")
+        self.execute(
+            "--apply", extra="wlans = false\nmanagement_ips = false\nclients = false\ndhcp = false"
+        )
         self.assertFalse(any("wlanconf" in path or "ip-addresses" in path for _, path in self.server.calls))
 
     def test_incomplete_vlan_mapping_prevents_writes(self):

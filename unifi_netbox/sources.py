@@ -6,13 +6,17 @@ import re
 import subprocess
 from urllib.parse import quote
 
-from .api import API, SyncError
+from .api import API, APIError, SyncError
 
 
 def records(response, label):
     data = response.get("data") if isinstance(response, dict) else None
     if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
         raise SyncError(f"{label}: invalid list. Check API permissions.")
+    meta = response.get("meta", {})
+    for count in (meta.get("count"), meta.get("total"), response.get("totalCount")):
+        if count is not None and (not str(count).isdecimal() or int(count) != len(data)):
+            raise SyncError(f"{label}: incomplete inventory. Check pagination and read permissions.")
     return data
 
 
@@ -24,6 +28,7 @@ class UniFiClient:
         else:
             login, prefix = "/api/auth/login", "/proxy/network"
         self.base = prefix + "/api/s/" + quote(site, safe="") + "/"
+        self.zones = prefix + "/v2/api/site/" + quote(site, safe="") + "/firewall-policies"
         response = self.api.request("POST", login, {"username": username, "password": password})
         if isinstance(response, dict) and response.get("meta", {}).get("rc") == "error":
             raise SyncError("UniFi: login failed. Check the local Network account.")
@@ -39,6 +44,34 @@ class UniFiClient:
 
     def networks(self):
         return self._read("rest/networkconf")
+
+    def clients(self):
+        return self._read("stat/sta")
+
+    def reservations(self):
+        return [r for r in self._read("rest/user") if r.get("use_fixedip") is True]
+
+    def firewall(self, mode):
+        results = {}
+        for api in ("classic", "zones") if mode == "auto" else (mode,):
+            try:
+                if api == "classic":
+                    results[api] = self._read("rest/firewallrule")
+                else:
+                    rows = self.api.request("GET", self.zones)
+                    if isinstance(rows, list):
+                        rows = {"data": rows}
+                    if isinstance(rows, dict) and rows.get("meta", {}).get("rc", "ok") != "ok":
+                        raise SyncError("UniFi: cannot read firewall policies. Check Network permissions.")
+                    results[api] = records(rows, "UniFi firewall")
+            except APIError as exc:
+                if mode != "auto" or exc.status not in (404, 405):
+                    raise
+        if not results:
+            raise SyncError(
+                "No supported UniFi firewall API. Check the controller or set firewall = false."
+            )
+        return results
 
     def wlans(self):
         # Discard wireless credentials and unrelated configuration.
