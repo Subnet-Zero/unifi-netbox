@@ -29,6 +29,8 @@ FILES = (
     *PACKAGE,
     "README.md",
     "README.de.md",
+    "docs/guide.md",
+    "docs/guide.de.md",
     "pyproject.toml",
     ".gitignore",
     "tests/test_sync.py",
