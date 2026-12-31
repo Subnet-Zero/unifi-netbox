@@ -73,6 +73,8 @@ Set any of these options to `false` under `[unifi]` to skip it. The [example con
 | `firewall`, `vpn` | Firewall inventory and configured VPN tunnels, independently. |
 | `cleanup` | Missing-device tracking and status changes. |
 
+If a DHCP reservation disagrees with a connected client or another reservation about the MAC for an IP, the default `dhcp_conflicts = "stop"` stops the run before writing. Check the assignments in UniFi. Set `dhcp_conflicts = "skip"` to omit only disputed addresses. The preview lists each skipped IP. The sync leaves its IPAM record untouched and still imports the client devices. Management IP conflicts and conflicts with unrelated NetBox records still stop the run.
+
 The default `firewall_api = "auto"` reads classic rules and zone policies. If one endpoint returns HTTP 404 or 405, the sync uses the other and retains any previously imported rules from the unavailable API. To query only one API, choose `"classic"` or `"zones"`. Permission failures stop the import before writing. If the controller has no firewall API, set `firewall = false`.
 
 ### Missing devices

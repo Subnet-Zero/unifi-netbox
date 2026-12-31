@@ -527,6 +527,64 @@ cleanup = false
         self.execute("--apply", extra="clients = false\ncleanup_after_days = 0")
         self.assertFalse(self.server.writes)
 
+    def test_reservation_conflicting_with_live_client_fails_closed(self):
+        self.server.network["stat/sta"] = [{"mac": "02:00:00:00:09:01", "ip": "192.0.2.31"}]
+        self.server.network["rest/user"] = [
+            {"mac": "02:00:00:00:09:02", "fixed_ip": "192.0.2.31", "use_fixedip": True}
+        ]
+        self.assertIn("dhcp_conflicts", self.execute("--apply", code=1))
+        self.assertFalse(self.server.writes)
+
+    def test_skip_isolates_only_the_disputed_address(self):
+        mac = "02:00:00:00:09:01"
+        self.server.network["stat/sta"] = [{"mac": mac, "ip": "192.0.2.31"}]
+        self.server.network["rest/user"] = [
+            {
+                "mac": "02:00:00:00:09:02",
+                "fixed_ip": "192.0.2.31",
+                "use_fixedip": True,
+                "network_id": "old",
+            },
+            {"mac": mac, "fixed_ip": "192.0.2.31", "use_fixedip": True},
+            {
+                "mac": "02:00:00:00:09:03",
+                "fixed_ip": "192.0.2.32",
+                "use_fixedip": True,
+                "network_id": "old",
+            },
+        ]
+        mode = 'dhcp_conflicts = "skip"'
+        output = self.execute("--apply", extra=mode)
+        self.assertIn("Skipping disputed DHCP address 192.0.2.31", output)
+        addresses = self.server.db["/api/ipam/ip-addresses/"]
+        self.assertEqual({row["address"] for row in addresses}, {"192.0.2.3/24", "192.0.2.32/24"})
+        self.assertEqual(len(self.server.db["/api/dcim/devices/"]), 2)
+        self.server.writes.clear()
+        self.server.network["rest/user"].reverse()
+        self.execute("--apply", extra=mode)
+        self.assertFalse(self.server.writes)
+
+    def test_disputed_address_cannot_be_deprecated_as_replaced(self):
+        mac = "02:00:00:00:09:01"
+        self.server.network["rest/user"] = [{"mac": mac, "fixed_ip": "192.0.2.31", "use_fixedip": True}]
+        self.execute("--apply")
+        row = self.server.db["/api/ipam/ip-addresses/"][-1]
+        self.server.network["rest/user"].extend(
+            [
+                {"mac": "02:00:00:00:09:02", "fixed_ip": "192.0.2.31", "use_fixedip": True},
+                {"mac": mac, "fixed_ip": "192.0.2.32", "use_fixedip": True},
+            ]
+        )
+        self.execute("--apply", extra='dhcp_conflicts = "skip"')
+        self.assertEqual(row["status"]["value"], "reserved")
+
+    def test_skip_does_not_override_management_conflicts(self):
+        self.server.network["rest/user"] = [
+            {"mac": "02:00:00:00:09:02", "fixed_ip": "192.0.2.3", "use_fixedip": True}
+        ]
+        self.assertIn("management IP", self.execute("--apply", extra='dhcp_conflicts = "skip"', code=1))
+        self.assertFalse(self.server.writes)
+
     def test_conflicting_reservations_fail_before_apply(self):
         self.server.network["rest/user"] = [
             {"mac": f"02:00:00:00:09:0{i}", "fixed_ip": "192.0.2.31", "use_fixedip": True} for i in (1, 2)

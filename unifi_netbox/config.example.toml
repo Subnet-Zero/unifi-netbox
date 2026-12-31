@@ -22,6 +22,7 @@ poe = true
 port_speeds = true
 clients = true
 dhcp = true
+dhcp_conflicts = "stop"     # stop or skip only the disputed client address
 firewall = true
 firewall_api = "auto"        # auto, classic, zones
 vpn = true

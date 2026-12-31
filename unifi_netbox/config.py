@@ -55,6 +55,8 @@ def section(name, data, required, optional=()):
             valid = type(value) is int and 0 <= value <= 3650
         elif key == "cleanup_action":
             valid = value in ("offline", "decommissioning")
+        elif key == "dhcp_conflicts":
+            valid = value in ("stop", "skip")
         elif key == "firewall_api":
             valid = value in ("auto", "classic", "zones")
         elif key in ("ram_base", "disk_base"):
@@ -99,6 +101,7 @@ def load(path):
             "controller",
             "cleanup_after_days",
             "cleanup_action",
+            "dhcp_conflicts",
             "firewall_api",
         ),
     )

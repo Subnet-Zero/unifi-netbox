@@ -73,6 +73,8 @@ Setze die gewünschte Option unter `[unifi]` auf `false`, um sie abzuschalten. I
 | `firewall`, `vpn` | Firewall-Regeln und konfigurierte VPN-Tunnel getrennt steuern. |
 | `cleanup` | Fehlende Geräte erfassen und ihren Status ändern. |
 
+Wenn eine DHCP-Reservierung und ein verbundener Client oder zwei Reservierungen für dieselbe IP unterschiedliche MACs melden, stoppt der Lauf vor dem Schreiben. Prüfe die Zuordnung in UniFi. Mit `dhcp_conflicts = "skip"` lässt du nur die strittige Adresse aus. Das Skript meldet sie in der Vorschau und lässt ihren vorhandenen IPAM-Eintrag unverändert. Die Client-Geräte bleiben im Import. Konflikte mit Management-Adressen oder fremden NetBox-Einträgen stoppen den Lauf weiterhin. Mit `dhcp_conflicts = "stop"` gilt wieder die Voreinstellung.
+
 Mit `firewall_api = "auto"` liest das Skript klassische Regeln und Zonenregeln. Meldet eine Schnittstelle HTTP 404 oder 405, nutzt das Skript die andere. Bereits erfasste Regeln der fehlenden Schnittstelle bleiben erhalten. Mit `"classic"` oder `"zones"` fragst du nur eine Variante ab. Fehlende Leserechte stoppen den Lauf vor dem ersten Schreibzugriff. Hat der Controller keine Firewall-API, setze `firewall = false`.
 
 ### Verschwundene Geräte

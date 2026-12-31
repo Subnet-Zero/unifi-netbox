@@ -94,7 +94,7 @@ def host_address(ip, prefixes):
     return f"{ip}/{network.prefixlen}"
 
 
-def sync_addresses(plan, records, attached, prefixes, live, dhcp):
+def sync_addresses(plan, records, attached, prefixes, live, dhcp, disputed):
     # Index by host address rather than mask. Reuse an old lease when DHCP moves it to another client.
     existing = {}
     for item in plan.rows(ADDRESSES):
@@ -165,7 +165,7 @@ def sync_addresses(plan, records, attached, prefixes, live, dhcp):
     # Keep replaced addresses for history and mark them deprecated.
     observed = {(mac, ip.version, fixed) for ip, (mac, _, fixed) in records.items()}
     for ip, items in existing.items():
-        if ip in records:
+        if ip in records or ip in disputed:
             continue
         for item in items:
             marker = MARKER.match(item.get("description", ""))
@@ -208,18 +208,30 @@ def import_clients(plan, source, options, prefixes, devices):
         for device in devices:
             if device.get("ip"):
                 management[device["mac"].upper()] = ipaddress.ip_address(device["ip"])
+    disputed = set()
     for row in source.reservations() if dhcp else []:
         mac = client_mac(row)
         ip = ipaddress.ip_address(row["fixed_ip"])
         if ip.is_unspecified or ip.is_link_local or ip.is_multicast or ip.is_loopback:
             raise SyncError("Invalid DHCP reservation. Check fixed addresses in UniFi.")
+        if ip in disputed:
+            continue
         if ip in records and records[ip][0] != mac:
-            raise SyncError(f"Conflicting reservation for {ip}. Check DHCP and client addresses.")
+            if options.get("dhcp_conflicts") != "skip" or ip in management.values():
+                raise SyncError(
+                    f"Conflicting DHCP reservation for {ip}. Check the MAC assignments. "
+                    'Use dhcp_conflicts = "skip" to omit disputed client addresses.'
+                )
+            # Neither a lease nor a reservation proves ownership. Keep existing IPAM data intact.
+            disputed.add(ip)
+            del records[ip]
+            plan.notes.append(f"Skipping disputed DHCP address {ip}. Check MAC assignments in UniFi.")
+            continue
         records[ip] = (mac, label(row) or labels.get(mac, ""), True)
     if management:
         sync_management_reservations(plan, management, records)
     if records:
-        sync_addresses(plan, records, attached, prefixes, live, dhcp)
+        sync_addresses(plan, records, attached, prefixes, live, dhcp, disputed)
 
 
 def sync_management_reservations(plan, management, records):
